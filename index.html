@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Head Yaw & 60fps Recorder</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #222;
+      color: #fff;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      padding: 20px;
+      transition: background-color 0.15s ease;
+      overflow: hidden;
+    }
+    /* 状態ごとの背景色 */
+    body.state-idle { background-color: #222222; }
+    body.state-low  { background-color: #1565C0; } /* 低すぎ：青 */
+    body.state-ok   { background-color: #2E7D32; } /* ちょうど良い：緑 */
+    body.state-high { background-color: #C62828; } /* 高すぎ：赤 */
+
+    #status-area {
+      text-align: center;
+      margin-top: 4vh;
+    }
+    #status-label {
+      font-size: 3.2rem;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+    }
+    #metrics {
+      margin-top: 16px;
+      font-size: 1.05rem;
+      line-height: 1.6;
+      background: rgba(0, 0, 0, 0.35);
+      padding: 12px 18px;
+      border-radius: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    /* 負荷軽減のためプレビューは小さく表示 */
+    #preview-wrapper {
+      position: relative;
+      width: 140px;
+      height: 186px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 2px solid rgba(255,255,255,0.4);
+      background: #000;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1); /* ミラー表示 */
+    }
+    #controls {
+      width: 100%;
+      max-width: 400px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 2vh;
+    }
+    button {
+      width: 100%;
+      padding: 16px;
+      font-size: 1.1rem;
+      font-weight: bold;
+      border: none;
+      border-radius: 12px;
+      cursor: pointer;
+      background: #fff;
+      color: #111;
+    }
+    button:disabled { opacity: 0.4; }
+    button.recording { background: #ffeb3b; color: #000; }
+    #download-link {
+      display: none;
+      text-align: center;
+      padding: 14px;
+      background: rgba(255,255,255,0.9);
+      color: #000;
+      border-radius: 12px;
+      font-weight: bold;
+      text-decoration: none;
+    }
+  </style>
+</head>
+<body class="state-idle">
+
+  <div id="status-area">
+    <div id="status-label">待機中</div>
+    <div id="metrics">
+      実カメラFPS: <span id="cam-fps">-</span> / 推論FPS: <span id="inf-fps">-</span><br>
+      Yaw角: <span id="yaw-val">0.0</span>° / RMS角速度: <span id="vel-val">0.0</span>°/s<br>
+      振れ幅(1秒間): <span id="amp-val">0.0</span>°
+    </div>
+  </div>
+
+  <div id="preview-wrapper">
+    <video id="video" playsinline muted autoplay></video>
+  </div>
+
+  <div id="controls">
+    <button id="btn-start">1. カメラ起動</button>
+    <button id="btn-rec" disabled>2. 録画開始</button>
+    <a id="download-link">動画を保存する</a>
+  </div>
+
+  <script type="module">
+    import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const video = document.getElementById("video");
+    const btnStart = document.getElementById("btn-start");
+    const btnRec = document.getElementById("btn-rec");
+    const downloadLink = document.getElementById("download-link");
+    const statusLabel = document.getElementById("status-label");
+
+    const camFpsEl = document.getElementById("cam-fps");
+    const infFpsEl = document.getElementById("inf-fps");
+    const yawValEl = document.getElementById("yaw-val");
+    const velValEl = document.getElementById("vel-val");
+    const ampValEl = document.getElementById("amp-val");
+
+    let faceLandmarker = null;
+    let mediaStream = null;
+    let mediaRecorder = null;
+    let recordedChunks = [];
+    let isRunning = false;
+
+    // 角度・速度履歴バッファ（直近1.0秒分を保持）
+    const history = []; // { t: ms, yaw: deg, vel: deg/s }
+    let prevYaw = null;
+    let prevTime = null;
+    let smoothedYaw = null;
+
+    // 推論FPS計測用
+    let infCount = 0;
+    let lastInfFpsTime = performance.now();
+
+    // 判定閾値（±10°, 2Hz の理論RMS角速度は約89 deg/s）
+    const THRESHOLD = {
+      MIN_RMS_VEL: 60,   // これ未満は「低すぎ」
+      MAX_RMS_VEL: 125,  // これ超過は「高すぎ」
+      MIN_AMP: 12,       // 1秒間の最小振れ幅（ピークtoピーク, deg）
+      MAX_AMP: 32        // 1秒間の最大振れ幅（ピークtoピーク, deg）
+    };
+
+    // MediaPipe初期化
+    async function initMediaPipe() {
+      statusLabel.textContent = "モデル読込中...";
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+      faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+          delegate: "GPU"
+        },
+        outputFacialTransformationMatrixes: true,
+        runningMode: "VIDEO",
+        numFaces: 1
+      });
+      statusLabel.textContent = "準備完了";
+    }
+
+    // 4x4変換行列からYaw角(度)を抽出
+    function extractYawDegrees(matrixData) {
+      // MediaPipeの4x4行列(column-major)からY軸回転(Yaw)を算出
+      const m02 = matrixData[8];
+      const m22 = matrixData[10];
+      const yawRad = Math.atan2(m02, m22);
+      return yawRad * (180 / Math.PI);
+    }
+
+    // 状態更新ロジック
+    function updateState(rmsVel, amplitude) {
+      const body = document.body;
+      body.classList.remove("state-idle", "state-low", "state-ok", "state-high");
+
+      if (rmsVel < THRESHOLD.MIN_RMS_VEL || amplitude < THRESHOLD.MIN_AMP) {
+        body.classList.add("state-low");
+        statusLabel.textContent = "低すぎ（もっと速く）";
+      } else if (rmsVel > THRESHOLD.MAX_RMS_VEL || amplitude > THRESHOLD.MAX_AMP) {
+        body.classList.add("state-high");
+        statusLabel.textContent = "高すぎ（ゆっくり）";
+      } else {
+        body.classList.add("state-ok");
+        statusLabel.textContent = "ちょうど良い！";
+      }
+    }
+
+    // 推論ループ
+    function processLoop() {
+      if (!isRunning) return;
+
+      const now = performance.now();
+      if (video.readyState >= 2 && faceLandmarker) {
+        const results = faceLandmarker.detectForVideo(video, now);
+
+        // 推論FPSカウント
+        infCount++;
+        if (now - lastInfFpsTime >= 1000) {
+          infFpsEl.textContent = infCount;
+          infCount = 0;
+          lastInfFpsTime = now;
+        }
+
+        if (results.facialTransformationMatrixes && results.facialTransformationMatrixes.length > 0) {
+          const rawYaw = extractYawDegrees(results.facialTransformationMatrixes[0].data);
+
+          // 軽いローパスフィルタでジッター除去
+          smoothedYaw = (smoothedYaw === null) ? rawYaw : (0.7 * rawYaw + 0.3 * smoothedYaw);
+
+          let instVel = 0;
+          if (prevTime !== null) {
+            const dt = (now - prevTime) / 1000;
+            if (dt > 0) {
+              instVel = (smoothedYaw - prevYaw) / dt;
+            }
+          }
+          prevYaw = smoothedYaw;
+          prevTime = now;
+
+          // 直近1000msの履歴を保持
+          history.push({ t: now, yaw: smoothedYaw, vel: instVel });
+          while (history.length > 0 && now - history[0].t > 1000) {
+            history.shift();
+          }
+
+          // RMS角速度と振れ幅(max - min)を計算
+          if (history.length >= 5) {
+            let sumSq = 0;
+            let minYaw = Infinity;
+            let maxYaw = -Infinity;
+            for (const item of history) {
+              sumSq += item.vel * item.vel;
+              if (item.yaw < minYaw) minYaw = item.yaw;
+              if (item.yaw > maxYaw) maxYaw = item.yaw;
+            }
+            const rmsVel = Math.sqrt(sumSq / history.length);
+            const amplitude = maxYaw - minYaw;
+
+            yawValEl.textContent = smoothedYaw.toFixed(1);
+            velValEl.textContent = rmsVel.toFixed(1);
+            ampValEl.textContent = amplitude.toFixed(1);
+
+            updateState(rmsVel, amplitude);
+          }
+        }
+      }
+      requestAnimationFrame(processLoop);
+    }
+
+    // カメラ起動
+    btnStart.addEventListener("click", async () => {
+      try {
+        btnStart.disabled = true;
+        if (!faceLandmarker) await initMediaPipe();
+
+        // 60fpsを優先要求（iOSで安定しやすい720pを指定）
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 60, max: 60 }
+          }
+        });
+
+        video.srcObject = mediaStream;
+        await video.play();
+
+        // 実際に取得できたカメラ設定（フレームレート）を確認
+        const track = mediaStream.getVideoTracks()[0];
+        const settings = track.getSettings();
+        camFpsEl.textContent = settings.frameRate ? settings.frameRate.toFixed(1) : "不明";
+
+        isRunning = true;
+        btnRec.disabled = false;
+        requestAnimationFrame(processLoop);
+      } catch (err) {
+        alert("カメラ起動エラー: " + err.message);
+        btnStart.disabled = false;
+      }
+    });
+
+    // 録画開始・停止
+    btnRec.addEventListener("click", () => {
+      if (!mediaRecorder || mediaRecorder.state === "inactive") {
+        recordedChunks = [];
+        downloadLink.style.display = "none";
+
+        // iOS Safari対応のMIMEタイプを選択
+        const mimeTypes = [
+          "video/mp4;codecs=avc1",
+          "video/mp4",
+          "video/webm;codecs=vp9",
+          "video/webm"
+        ];
+        const selectedMime = mimeTypes.find(type => MediaRecorder.isTypeSupported(type)) || "";
+
+        mediaRecorder = selectedMime
+          ? new MediaRecorder(mediaStream, { mimeType: selectedMime })
+          : new MediaRecorder(mediaStream);
+
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+        };
+
+        mediaRecorder.onstop = () => {
+          const blob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || "video/mp4" });
+          const url = URL.createObjectURL(blob);
+          const ext = (mediaRecorder.mimeType && mediaRecorder.mimeType.includes("webm")) ? "webm" : "mp4";
+          const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+
+          downloadLink.href = url;
+          downloadLink.download = `yaw_rec_${timestamp}.${ext}`;
+          downloadLink.textContent = `動画を保存 (${(blob.size / 1024 / 1024).toFixed(1)} MB)`;
+          downloadLink.style.display = "block";
+        };
+
+        mediaRecorder.start(200); // 200msごとにチャンク出力
+        btnRec.textContent = "■ 録画停止";
+        btnRec.classList.add("recording");
+      } else {
+        mediaRecorder.stop();
+        btnRec.textContent = "2. 録画開始";
+        btnRec.classList.remove("recording");
+      }
+    });
+  </script>
+</body>
+</html>
